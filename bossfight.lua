@@ -22,8 +22,10 @@ local POST_DODGE_HOLD  = 0.2
 local TP_COOLDOWN      = 0.12
 local ZONE_HEIGHT_PAD  = 3
 local AOE_GAP          = 10
-local FINISH_WAIT      = 2.0   -- wait after FinishMinigame before skip+start
-local FINISH_TP_POS = Vector3.new(65.96, 9.29, -94.89)
+local FINISH_WAIT      = 5.0
+local FINISH_TP_POS    = Vector3.new(65.96, 9.29, -94.89)
+local TP_CONFIRM_TOL   = 3
+local TP_CONFIRM_TIMEOUT = 5
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -46,6 +48,7 @@ local currentZoneId = nil
 local lastTp = 0
 local dodgeUntil = 0
 local finishThread = nil
+local minigameActive = false    -- NEW: dodge only runs during a live minigame
 
 local function now() return workspace:GetServerTimeNow() end
 local function toVec3(v)
@@ -209,10 +212,24 @@ end
 local function triggerSkipAndStart()
 	if finishThread then task.cancel(finishThread) end
 	finishThread = task.spawn(function()
-		-- Teleport to the finish location first
 		tpTo(FINISH_TP_POS)
+
+		local startTime = now()
+		while true do
+			local hrp = getHRP()
+			if hrp then
+				if (hrp.Position - FINISH_TP_POS).Magnitude <= TP_CONFIRM_TOL then
+					break
+				end
+				tpTo(FINISH_TP_POS)
+			end
+			if now() - startTime > TP_CONFIRM_TIMEOUT then break end
+			task.wait(0.1)
+		end
+
 		task.wait(FINISH_WAIT)
 		if not autoStart then return end
+
 		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
 		task.wait(0.5)
 		Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
@@ -224,6 +241,10 @@ Remote.OnClientEvent:Connect(function(name, ...)
 	local args = { ... }
 
 	if name == "FinishMinigame" then
+		minigameActive = false         -- stop dodge/zone movement
+		zones = {}; zoneOrder = {}; attacks = {}
+		currentZoneId = nil
+		dodgeUntil = 0
 		if autoStart then
 			triggerSkipAndStart()
 		end
@@ -279,6 +300,7 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		if id ~= nil then attacks[id] = nil end
 
 	elseif name == "StartMinigame" then
+		minigameActive = true          -- dodge/zone movement allowed again
 		zones = {}; zoneOrder = {}; attacks = {}
 		currentZoneId = nil
 		dodgeUntil = 0
@@ -329,6 +351,13 @@ Tab:CreateToggle({
 -- ===== MAIN LOOP =====
 RunService.Heartbeat:Connect(function()
 	pruneExpired()
+
+	-- NEW: do nothing (no TP, no hold) when not in a minigame
+	if not minigameActive then
+		stateParagraph:Set({ Title = "Dodge State", Content = "IDLE (not in minigame)" })
+		return
+	end
+
 	if not autoDodge then return end
 
 	local t = now()
