@@ -2,7 +2,7 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 local Window = Rayfield:CreateWindow({
 	Name = "Glacier Guardian Helper",
 	LoadingTitle = "Glacier Guardian Helper",
-	LoadingSubtitle = "fixed BossUtil dodges + finish skip/start + click spam",
+	LoadingSubtitle = "AOE hold + sticky zones + cone/line dodges",
 	ConfigurationSaving = { Enabled = false },
 	KeySystem = false,
 })
@@ -14,19 +14,21 @@ local Remote = game:GetService("ReplicatedStorage")
 	.Shared.Framework.Network.Remote.RemoteEvent
 
 -- ===== CONFIG =====
-local BOSS_NAME          = "Glacier Guardian"
-local BOSS_CENTER        = Vector3.new(16000, 1005, 1.3)
-local HIT_LENIENCY       = 1
-local DODGE_LEAD         = 1.6
-local POST_DODGE_HOLD    = 0.25
-local TP_COOLDOWN        = 0.12
-local ZONE_HEIGHT_PAD    = 3
-local AOE_GAP            = 10
-local FINISH_WAIT        = 5.0
-local FINISH_TP_POS      = Vector3.new(65.96, 9.29, -94.89)
-local TP_CONFIRM_TOL     = 3
-local TP_CONFIRM_TIMEOUT = 10
-local CLICK_INTERVAL     = 0.3
+local BOSS_NAME              = "Glacier Guardian"
+local BOSS_CENTER            = Vector3.new(16000, 1005, 1.3)
+local HIT_LENIENCY           = 1
+local DODGE_LEAD             = 1.75
+local AOE_POST_WAIT          = 0.2
+local ATTACK_POST_WAIT       = 0.2
+local TP_COOLDOWN            = 0.12
+local ZONE_HEIGHT_PAD        = 3
+local AOE_GAP                = 10
+local SIDEWAY_SAFE_DIST      = 88 -- outside 75-stud Cone radius
+local FINISH_WAIT            = 5.0
+local FINISH_TP_POS          = Vector3.new(65.96, 9.29, -94.89)
+local TP_CONFIRM_TOL         = 3
+local TP_CONFIRM_TIMEOUT     = 10
+local CLICK_INTERVAL         = 0.3
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -48,7 +50,9 @@ local autoStart       = true
 local autoClick       = true
 local currentZoneId   = nil
 local lastTp          = 0
-local dodgeUntil      = 0
+local holdUntil       = 0
+local holdPos         = nil
+local holdReason      = nil
 local finishThread    = nil
 local clickThread     = nil
 local clickCount      = 0
@@ -63,6 +67,15 @@ local function toVec3(v)
 end
 local function flat(v) return Vector3.new(v.X, 0, v.Z) end
 local function flatDist(a, b) return (flat(a) - flat(b)).Magnitude end
+
+local function normalizeAttack(raw)
+	local s = tostring(raw or ""):lower():gsub("[%s_%-]", "")
+	if s:find("sideways", 1, true) or s:find("sideway", 1, true) then return "SlashSideways" end
+	if s:find("vertical", 1, true) then return "SlashVertical" end
+	if s:find("throw", 1, true) then return "Throw" end
+	if s:find("aoe", 1, true) then return "AOE" end
+	return tostring(raw or "")
+end
 
 local function getHRP()
 	local c = Players.LocalPlayer.Character
@@ -90,7 +103,8 @@ local function getIntoRing(rw, gap, distBossToTarget, distBossToPoint)
 end
 
 local function isInsideAttack(atk, testPos)
-	local shape = SHAPES[atk.Attack]
+	local atkName = normalizeAttack(atk.Attack)
+	local shape = SHAPES[atkName]
 	if not shape then return false end
 
 	local boss = BOSS_CENTER
@@ -108,7 +122,7 @@ local function isInsideAttack(atk, testPos)
 		return into >= HIT_LENIENCY and into <= (ringWidth - HIT_LENIENCY)
 
 	elseif shape.Kind == "Cone" then
-		local off = flat(testPos - origin)
+		local off = flat(testPos - boss)
 		local d = off.Magnitude
 		if d > math.max(0, shape.Radius - HIT_LENIENCY) then return false end
 		if d < 1 then return true end
@@ -118,49 +132,20 @@ local function isInsideAttack(atk, testPos)
 		return off.Unit:Dot(dir.Unit) >= cosHalf
 
 	elseif shape.Kind == "Line" then
-		local off = flat(testPos - origin)
+		local off = flat(testPos - boss)
 		local dir = flat(facing)
-		if dir.Magnitude < 1e-3 then return false end
+		if dir.Magnitude < 1e-3 then
+			return atk.Target and (flatDist(testPos, atk.Target) <= shape.Width) or false
+		end
 		dir = dir.Unit
 		local along = off:Dot(dir)
-		local lateral = off:Dot(dir:Cross(Vector3.new(0, 1, 0)))
-		return along >= 0 and along <= math.max(0, shape.Length - HIT_LENIENCY)
-			and math.abs(lateral) <= math.max(0, shape.Width / 2 - HIT_LENIENCY)
+		local lateral = math.abs(off:Dot(dir:Cross(Vector3.new(0, 1, 0))))
+		local inLine = along >= -4 and along <= math.max(0, shape.Length - HIT_LENIENCY)
+			and lateral <= math.max(0, shape.Width / 2 + HIT_LENIENCY)
+		local nearTarget = atk.Target and (flatDist(testPos, atk.Target) <= shape.Width * 0.75) or false
+		return inLine or nearTarget
 	end
 	return false
-end
-
-local function aoeSafePosition(atk, twoZones, hrp)
-	-- 1) Prefer an active BossZone outside the AOE rings
-	for _, e in ipairs(twoZones) do
-		if not isInsideAttack(atk, e.z.Pos) then
-			return e.z.Pos, ("AOE zone #%s"):format(tostring(e.id)), e.id
-		end
-	end
-
-	-- 2) Sample radii around BOSS_CENTER along the player's angle (and fallback angles) to find a true gap
-	local baseDir = flat(hrp.Position - BOSS_CENTER)
-	if baseDir.Magnitude < 1 then
-		baseDir = atk.Target and flat(atk.Target - BOSS_CENTER) or Vector3.new(1, 0, 0)
-	end
-	if baseDir.Magnitude < 1e-3 then baseDir = Vector3.new(1, 0, 0) end
-	baseDir = baseDir.Unit
-
-	local angles = { 0, 0.4, -0.4, 0.9, -0.9, 1.6, -1.6, math.pi }
-	local radii = { 4, 12, 20, 28, 36, 44, 52, 60, 70, 82 }
-
-	for _, ang in ipairs(angles) do
-		local c, s = math.cos(ang), math.sin(ang)
-		local dir = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
-		for _, r in ipairs(radii) do
-			local candidate = Vector3.new(BOSS_CENTER.X + dir.X * r, BOSS_CENTER.Y, BOSS_CENTER.Z + dir.Z * r)
-			if not isInsideAttack(atk, candidate) then
-				return candidate, ("AOE gap r=%.0f"):format(r), nil
-			end
-		end
-	end
-
-	return Vector3.new(BOSS_CENTER.X + baseDir.X * 65, BOSS_CENTER.Y, BOSS_CENTER.Z + baseDir.Z * 65), "AOE outer", nil
 end
 
 local function touchOrder(id)
@@ -185,7 +170,7 @@ local function pruneExpired()
 		end
 	end
 	for id, a in pairs(attacks) do
-		if a.HitAt and t > a.HitAt + 0.6 then attacks[id] = nil end
+		if a.HitAt and t > a.HitAt + 0.8 then attacks[id] = nil end
 	end
 end
 
@@ -203,10 +188,19 @@ local function getTwoZones()
 	return out
 end
 
+local function getOtherZone(twoZones)
+	for _, e in ipairs(twoZones) do
+		if e.id ~= currentZoneId then
+			return e
+		end
+	end
+	return twoZones[1]
+end
+
 local function getActiveAttacks(t)
 	local list = {}
 	for _, a in pairs(attacks) do
-		if not a.HitAt or t <= a.HitAt + 0.6 then
+		if not a.HitAt or t <= a.HitAt + 0.8 then
 			table.insert(list, a)
 		end
 	end
@@ -216,57 +210,72 @@ local function getActiveAttacks(t)
 	return list
 end
 
-local function anyAttackHits(activeList, pos)
-	for _, a in ipairs(activeList) do
-		if isInsideAttack(a, pos) then
-			return true
+local function aoeSafePosition(atk, twoZones, hrp)
+	for _, e in ipairs(twoZones) do
+		if not isInsideAttack(atk, e.z.Pos) then
+			return e.z.Pos, ("AOE zone #%s"):format(tostring(e.id)), e.id
 		end
 	end
-	return false
+
+	local baseDir = flat(hrp.Position - BOSS_CENTER)
+	if baseDir.Magnitude < 1 then
+		baseDir = atk.Target and flat(atk.Target - BOSS_CENTER) or Vector3.new(1, 0, 0)
+	end
+	if baseDir.Magnitude < 1e-3 then baseDir = Vector3.new(1, 0, 0) end
+	baseDir = baseDir.Unit
+
+	local angles = { 0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, math.pi }
+	local radii = { 4, 12, 20, 28, 36, 44, 52, 60, 70, 84 }
+
+	for _, ang in ipairs(angles) do
+		local c, s = math.cos(ang), math.sin(ang)
+		local dir = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
+		for _, r in ipairs(radii) do
+			local candidate = Vector3.new(BOSS_CENTER.X + dir.X * r, BOSS_CENTER.Y, BOSS_CENTER.Z + dir.Z * r)
+			if not isInsideAttack(atk, candidate) then
+				return candidate, ("AOE gap r=%.0f"):format(r), nil
+			end
+		end
+	end
+
+	return Vector3.new(BOSS_CENTER.X + baseDir.X * SIDEWAY_SAFE_DIST, BOSS_CENTER.Y, BOSS_CENTER.Z + baseDir.Z * SIDEWAY_SAFE_DIST), "AOE outer", nil
 end
 
-local function pickDestFor(atk, activeList, twoZones, hrp)
-	if atk.Attack == "AOE" then
-		return aoeSafePosition(atk, twoZones, hrp)
-	end
-
-	local safeZones = {}
+local function sidewaySafePosition(atk, twoZones, hrp)
+	-- Prefer a BossZone outside the SlashSideways attack zone
+	local bestZone, bestDist = nil, -1
 	for _, e in ipairs(twoZones) do
-		if not anyAttackHits(activeList, e.z.Pos) then
-			table.insert(safeZones, e)
+		if not isInsideAttack(atk, e.z.Pos) then
+			local d = flatDist(e.z.Pos, BOSS_CENTER)
+			if d > bestDist then
+				bestZone, bestDist = e, d
+			end
 		end
 	end
-	if #safeZones > 0 then
-		local best, bd = nil, math.huge
-		for _, e in ipairs(safeZones) do
-			local d = flatDist(hrp.Position, e.z.Pos)
-			if d < bd then best, bd = e, d end
-		end
-		return best.z.Pos, ("zone #%s"):format(tostring(best.id)), best.id
+	if bestZone then
+		return bestZone.z.Pos, ("Sideway zone #%s"):format(tostring(bestZone.id)), bestZone.id
 	end
 
-	-- Fallback: pick the zone farthest from attack target if both overlap
-	if #twoZones > 0 then
-		local best, bd = twoZones[1], -1
-		local ref = atk.Target or BOSS_CENTER
-		for _, e in ipairs(twoZones) do
-			local d = flatDist(e.z.Pos, ref)
-			if d > bd then best, bd = e, d end
-		end
-		return best.z.Pos, ("far zone #%s"):format(tostring(best.id)), best.id
+	-- Fallback: safe distance away from boss center opposite facing (or player)
+	local dir
+	if atk.Facing and flat(atk.Facing).Magnitude > 1e-3 then
+		dir = (-flat(atk.Facing)).Unit
+	else
+		dir = flat(hrp.Position - BOSS_CENTER)
+		if dir.Magnitude < 1e-3 then dir = Vector3.new(1, 0, 0) end
+		dir = dir.Unit
 	end
-
-	local away = flat(hrp.Position - (atk.Target or BOSS_CENTER))
-	if away.Magnitude < 1 then away = Vector3.new(1, 0, 0) end
-	return hrp.Position + away.Unit * 30, "runaway", nil
+	local safePos = Vector3.new(
+		BOSS_CENTER.X + dir.X * SIDEWAY_SAFE_DIST,
+		BOSS_CENTER.Y,
+		BOSS_CENTER.Z + dir.Z * SIDEWAY_SAFE_DIST
+	)
+	return safePos, ("Sideway far r=%.0f"):format(SIDEWAY_SAFE_DIST), nil
 end
 
 -- ===== BOSS CLICK SPAM =====
 local function startClicks()
-	if clickThread then
-		task.cancel(clickThread)
-		clickThread = nil
-	end
+	if clickThread then task.cancel(clickThread); clickThread = nil end
 	clickThread = task.spawn(function()
 		while autoClick and minigameActive and not movementLocked do
 			clickCount = clickCount + 1
@@ -278,18 +287,12 @@ local function startClicks()
 end
 
 local function stopClicks()
-	if clickThread then
-		task.cancel(clickThread)
-		clickThread = nil
-	end
+	if clickThread then task.cancel(clickThread); clickThread = nil end
 end
 
 -- ===== FINISH-TRIGGERED SKIP + START =====
 local function triggerSkipAndStart()
-	if finishThread then
-		task.cancel(finishThread)
-		finishThread = nil
-	end
+	if finishThread then task.cancel(finishThread); finishThread = nil end
 	finishThread = task.spawn(function()
 		tpTo(FINISH_TP_POS)
 
@@ -304,30 +307,18 @@ local function triggerSkipAndStart()
 			tpTo(FINISH_TP_POS)
 			task.wait(0.1)
 		end
-
-		if not confirmed then
-			warn("[GG] could not confirm finish TP, aborting start")
-			finishThread = nil
-			return
-		end
+		if not confirmed then finishThread = nil; return end
 
 		local waitEnd = now() + FINISH_WAIT
 		while now() < waitEnd do
-			if not autoStart then
-				finishThread = nil
-				return
-			end
+			if not autoStart then finishThread = nil; return end
 			local hrp = getHRP()
 			if hrp and (hrp.Position - FINISH_TP_POS).Magnitude > TP_CONFIRM_TOL then
 				tpTo(FINISH_TP_POS)
 			end
 			task.wait(0.1)
 		end
-
-		if not autoStart then
-			finishThread = nil
-			return
-		end
+		if not autoStart then finishThread = nil; return end
 
 		applyDifficulty(selectedDifficulty)
 		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
@@ -349,11 +340,8 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		stopClicks()
 		zones = {}; zoneOrder = {}; attacks = {}
 		currentZoneId = nil
-		dodgeUntil = 0
-		lastTp = 0
-		if autoStart then
-			triggerSkipAndStart()
-		end
+		holdUntil = 0; holdPos = nil; holdReason = nil; lastTp = 0
+		if autoStart then triggerSkipAndStart() end
 
 	elseif name == "BossZone" then
 		local id, posArg, radius, startT, endT, replacedId = args[1], args[2], args[3], args[4], args[5], args[6]
@@ -385,7 +373,7 @@ Remote.OnClientEvent:Connect(function(name, ...)
 				local id = d.Id or ("atk_" .. tostring(d.Attack))
 				attacks[id] = {
 					Id = id,
-					Attack = d.Attack,
+					Attack = normalizeAttack(d.Attack),
 					Target = toVec3(d.Target),
 					Facing = toVec3(d.Facing),
 					StartedAt = tonumber(d.StartedAt),
@@ -403,11 +391,9 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		movementLocked = false
 		zones = {}; zoneOrder = {}; attacks = {}
 		currentZoneId = nil
-		dodgeUntil = 0
+		holdUntil = 0; holdPos = nil; holdReason = nil
 		clickCount = 0
-		if autoClick then
-			startClicks()
-		end
+		if autoClick then startClicks() end
 	end
 end)
 
@@ -455,11 +441,8 @@ Tab:CreateToggle({
 	CurrentValue = true,
 	Callback = function(v)
 		autoClick = v
-		if v and minigameActive and not movementLocked then
-			startClicks()
-		elseif not v then
-			stopClicks()
-		end
+		if v and minigameActive and not movementLocked then startClicks()
+		elseif not v then stopClicks() end
 	end,
 })
 
@@ -486,51 +469,98 @@ RunService.Heartbeat:Connect(function()
 		currentZoneId = twoZones[#twoZones].id
 	end
 
+	-- Hold AOE / SlashSideways position until attack finishes + 0.2s
+	if holdPos and t < holdUntil then
+		if flatDist(hrp.Position, holdPos) > 4 and (t - lastTp) >= TP_COOLDOWN then
+			tpTo(holdPos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
+			lastTp = t
+		end
+		stateParagraph:Set({
+			Title = "Dodge State",
+			Content = ("HOLD %s (%.2fs)"):format(tostring(holdReason or "SAFE"), holdUntil - t),
+		})
+		return
+	elseif holdPos and t >= holdUntil then
+		holdPos = nil
+		holdReason = nil
+	end
+
 	local activeList = getActiveAttacks(t)
 	local soonest = activeList[1]
-
-	if t < dodgeUntil then
-		local upcomingRem = soonest and soonest.HitAt and (soonest.HitAt - t) or math.huge
-		if upcomingRem > DODGE_LEAD then
-			stateParagraph:Set({
-				Title = "Dodge State",
-				Content = ("HOLD POST-DODGE (%.2fs)"):format(dodgeUntil - t),
-			})
-			return
-		end
-	end
+	local curZone = currentZoneId and zones[currentZoneId] or nil
 
 	if soonest then
 		local rem = soonest.HitAt and (soonest.HitAt - t) or 0
 		if rem <= DODGE_LEAD and rem > -0.25 then
-			local myPos = hrp.Position
-			local curZone = currentZoneId and zones[currentZoneId] or nil
-			local needsMove = anyAttackHits(activeList, myPos)
-				or (curZone and anyAttackHits(activeList, curZone.Pos))
+			local atkName = soonest.Attack
 
-			if needsMove then
-				local dest, why, newZoneId = pickDestFor(soonest, activeList, twoZones, hrp)
-				if newZoneId then
-					currentZoneId = newZoneId
+			if atkName == "AOE" then
+				local needsAoe = isInsideAttack(soonest, hrp.Position)
+					or (curZone and isInsideAttack(soonest, curZone.Pos))
+				if needsAoe then
+					local dest, why, zoneId = aoeSafePosition(soonest, twoZones, hrp)
+					if zoneId then
+						currentZoneId = zoneId
+						holdPos = nil
+						holdReason = nil
+					else
+						holdPos = dest
+						holdReason = why
+						holdUntil = (soonest.HitAt or t) + AOE_POST_WAIT
+					end
+					if (t - lastTp) >= TP_COOLDOWN then
+						tpTo(dest + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
+						lastTp = t
+					end
+					stateParagraph:Set({ Title = "Dodge State", Content = why })
+					return
 				end
-				if dest and (t - lastTp) >= TP_COOLDOWN then
-					tpTo(dest + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
-					lastTp = t
-					dodgeUntil = (soonest.HitAt or t) + POST_DODGE_HOLD
-					stateParagraph:Set({
-						Title = "Dodge State",
-						Content = ("%s -> %s (hold %.2fs)"):format(tostring(soonest.Attack), why, dodgeUntil - t),
-					})
+
+			elseif atkName == "SlashSideways" then
+				local needsSideway = isInsideAttack(soonest, hrp.Position)
+					or (curZone and isInsideAttack(soonest, curZone.Pos))
+				if needsSideway then
+					local dest, why, zoneId = sidewaySafePosition(soonest, twoZones, hrp)
+					if zoneId then
+						currentZoneId = zoneId
+					end
+					holdPos = dest
+					holdReason = why
+					holdUntil = (soonest.HitAt or t) + ATTACK_POST_WAIT
+					if (t - lastTp) >= TP_COOLDOWN then
+						tpTo(dest + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
+						lastTp = t
+					end
+					stateParagraph:Set({ Title = "Dodge State", Content = why })
+					return
 				end
-				return
+
+			elseif atkName == "Throw" or atkName == "SlashVertical" then
+				local threatened = isInsideAttack(soonest, hrp.Position)
+					or (curZone and isInsideAttack(soonest, curZone.Pos))
+				if threatened and #twoZones >= 2 then
+					local other = getOtherZone(twoZones)
+					if other and other.id ~= currentZoneId then
+						currentZoneId = other.id
+						if (t - lastTp) >= TP_COOLDOWN then
+							tpTo(other.z.Pos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
+							lastTp = t
+						end
+						stateParagraph:Set({
+							Title = "Dodge State",
+							Content = ("%s -> Zone #%s (stay)"):format(atkName, tostring(other.id)),
+						})
+						return
+					end
+				end
 			end
 		end
 	end
 
-	local hold = currentZoneId and zones[currentZoneId] or nil
-	if hold then
-		if flatDist(hrp.Position, hold.Pos) > 5 and (t - lastTp) >= TP_COOLDOWN then
-			tpTo(hold.Pos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
+	-- Sticky hold on currentZoneId (no snap-back after Throw/SlashVertical or AOE wait)
+	if curZone then
+		if flatDist(hrp.Position, curZone.Pos) > 5 and (t - lastTp) >= TP_COOLDOWN then
+			tpTo(curZone.Pos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
 			lastTp = t
 		end
 		stateParagraph:Set({
