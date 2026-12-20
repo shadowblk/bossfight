@@ -22,7 +22,8 @@ local POST_DODGE_HOLD  = 0.2
 local TP_COOLDOWN      = 0.12
 local ZONE_HEIGHT_PAD  = 3
 local AOE_GAP          = 10
-local FINISH_WAIT      = 5.0   -- wait after FinishMinigame before skip+start
+local FINISH_WAIT      = 2.0   -- wait after FinishMinigame before skip+start
+local FINISH_TP_POS = Vector3.new(65.96, 9.29, -94.89)
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -208,6 +209,8 @@ end
 local function triggerSkipAndStart()
 	if finishThread then task.cancel(finishThread) end
 	finishThread = task.spawn(function()
+		-- Teleport to the finish location first
+		tpTo(FINISH_TP_POS)
 		task.wait(FINISH_WAIT)
 		if not autoStart then return end
 		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
