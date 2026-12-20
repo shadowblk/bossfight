@@ -2,7 +2,7 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 local Window = Rayfield:CreateWindow({
 	Name = "Glacier Guardian Helper",
 	LoadingTitle = "Glacier Guardian Helper",
-	LoadingSubtitle = "AOE hold + sticky zones + cone/line dodges",
+	LoadingSubtitle = "AOE gap bias + sideway distance dodge",
 	ConfigurationSaving = { Enabled = false },
 	KeySystem = false,
 })
@@ -21,9 +21,11 @@ local DODGE_LEAD             = 1.75
 local AOE_POST_WAIT          = 0.2
 local ATTACK_POST_WAIT       = 0.2
 local TP_COOLDOWN            = 0.12
-local ZONE_HEIGHT_PAD        = 3
+local ZONE_HEIGHT_PAD        = 2.5
 local AOE_GAP                = 10
-local SIDEWAY_SAFE_DIST      = 88 -- outside 75-stud Cone radius
+local AOE_GAP_BIAS           = 2.0
+local SIDEWAY_SAFE_DIST      = 85
+local MIN_SAFE_RADIUS        = 8
 local FINISH_WAIT            = 5.0
 local FINISH_TP_POS          = Vector3.new(65.96, 9.29, -94.89)
 local TP_CONFIRM_TOL         = 3
@@ -190,9 +192,7 @@ end
 
 local function getOtherZone(twoZones)
 	for _, e in ipairs(twoZones) do
-		if e.id ~= currentZoneId then
-			return e
-		end
+		if e.id ~= currentZoneId then return e end
 	end
 	return twoZones[1]
 end
@@ -217,60 +217,65 @@ local function aoeSafePosition(atk, twoZones, hrp)
 		end
 	end
 
-	local baseDir = flat(hrp.Position - BOSS_CENTER)
-	if baseDir.Magnitude < 1 then
-		baseDir = atk.Target and flat(atk.Target - BOSS_CENTER) or Vector3.new(1, 0, 0)
-	end
+	local dBossTgt = atk.Target and flatDist(BOSS_CENTER, atk.Target) or 0
+	local gapMid   = dBossTgt + ringWidth / 2 + AOE_GAP / 2
+	local safeDist = math.max(MIN_SAFE_RADIUS, gapMid - AOE_GAP_BIAS)
+
+	local baseDir = (atk.Target and flat(atk.Target - BOSS_CENTER)) or flat(hrp.Position - BOSS_CENTER)
 	if baseDir.Magnitude < 1e-3 then baseDir = Vector3.new(1, 0, 0) end
 	baseDir = baseDir.Unit
 
-	local angles = { 0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, math.pi }
-	local radii = { 4, 12, 20, 28, 36, 44, 52, 60, 70, 84 }
+	local probeAngles = { 0, 0.35, -0.35, 0.7, -0.7, 1.05, -1.05, 1.4, -1.4, math.pi }
+	local probeRadii  = { safeDist, safeDist + 4, safeDist - 4, gapMid, gapMid + 5 }
 
-	for _, ang in ipairs(angles) do
+	for _, ang in ipairs(probeAngles) do
 		local c, s = math.cos(ang), math.sin(ang)
 		local dir = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
-		for _, r in ipairs(radii) do
-			local candidate = Vector3.new(BOSS_CENTER.X + dir.X * r, BOSS_CENTER.Y, BOSS_CENTER.Z + dir.Z * r)
-			if not isInsideAttack(atk, candidate) then
-				return candidate, ("AOE gap r=%.0f"):format(r), nil
+		for _, r in ipairs(probeRadii) do
+			r = math.max(MIN_SAFE_RADIUS, r)
+			local cand = Vector3.new(BOSS_CENTER.X + dir.X * r, BOSS_CENTER.Y, BOSS_CENTER.Z + dir.Z * r)
+			if not isInsideAttack(atk, cand) then
+				return cand, ("AOE gap r=%.0f ang=%.2f"):format(r, ang), nil
 			end
 		end
 	end
 
-	return Vector3.new(BOSS_CENTER.X + baseDir.X * SIDEWAY_SAFE_DIST, BOSS_CENTER.Y, BOSS_CENTER.Z + baseDir.Z * SIDEWAY_SAFE_DIST), "AOE outer", nil
+	local fallback = Vector3.new(
+		BOSS_CENTER.X + baseDir.X * (safeDist + 30),
+		BOSS_CENTER.Y,
+		BOSS_CENTER.Z + baseDir.Z * (safeDist + 30)
+	)
+	return fallback, ("AOE outer r=%.0f"):format(safeDist + 30), nil
 end
 
 local function sidewaySafePosition(atk, twoZones, hrp)
-	-- Prefer a BossZone outside the SlashSideways attack zone
-	local bestZone, bestDist = nil, -1
-	for _, e in ipairs(twoZones) do
-		if not isInsideAttack(atk, e.z.Pos) then
-			local d = flatDist(e.z.Pos, BOSS_CENTER)
-			if d > bestDist then
-				bestZone, bestDist = e, d
-			end
-		end
-	end
-	if bestZone then
-		return bestZone.z.Pos, ("Sideway zone #%s"):format(tostring(bestZone.id)), bestZone.id
+	local facing = atk.Facing and flat(atk.Facing)
+	if not facing or facing.Magnitude < 1e-3 then
+		local away = flat(hrp.Position - BOSS_CENTER)
+		if away.Magnitude < 1e-3 then away = Vector3.new(1, 0, 0) end
+		facing = away.Unit
+	else
+		facing = facing.Unit
 	end
 
-	-- Fallback: safe distance away from boss center opposite facing (or player)
-	local dir
-	if atk.Facing and flat(atk.Facing).Magnitude > 1e-3 then
-		dir = (-flat(atk.Facing)).Unit
-	else
-		dir = flat(hrp.Position - BOSS_CENTER)
-		if dir.Magnitude < 1e-3 then dir = Vector3.new(1, 0, 0) end
-		dir = dir.Unit
-	end
-	local safePos = Vector3.new(
-		BOSS_CENTER.X + dir.X * SIDEWAY_SAFE_DIST,
+	local behindDir = (-facing)
+	local dest = Vector3.new(
+		BOSS_CENTER.X + behindDir.X * SIDEWAY_SAFE_DIST,
 		BOSS_CENTER.Y,
-		BOSS_CENTER.Z + dir.Z * SIDEWAY_SAFE_DIST
+		BOSS_CENTER.Z + behindDir.Z * SIDEWAY_SAFE_DIST
 	)
-	return safePos, ("Sideway far r=%.0f"):format(SIDEWAY_SAFE_DIST), nil
+
+	local guard = 0
+	while isInsideAttack(atk, dest) and guard < 5 do
+		guard = guard + 1
+		dest = Vector3.new(
+			BOSS_CENTER.X + behindDir.X * (SIDEWAY_SAFE_DIST + guard * 5),
+			BOSS_CENTER.Y,
+			BOSS_CENTER.Z + behindDir.Z * (SIDEWAY_SAFE_DIST + guard * 5)
+		)
+	end
+
+	return dest, ("Sideway behind r=%.0f"):format(flatDist(dest, BOSS_CENTER)), nil
 end
 
 -- ===== BOSS CLICK SPAM =====
@@ -469,7 +474,6 @@ RunService.Heartbeat:Connect(function()
 		currentZoneId = twoZones[#twoZones].id
 	end
 
-	-- Hold AOE / SlashSideways position until attack finishes + 0.2s
 	if holdPos and t < holdUntil then
 		if flatDist(hrp.Position, holdPos) > 4 and (t - lastTp) >= TP_COOLDOWN then
 			tpTo(holdPos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
@@ -557,7 +561,6 @@ RunService.Heartbeat:Connect(function()
 		end
 	end
 
-	-- Sticky hold on currentZoneId (no snap-back after Throw/SlashVertical or AOE wait)
 	if curZone then
 		if flatDist(hrp.Position, curZone.Pos) > 5 and (t - lastTp) >= TP_COOLDOWN then
 			tpTo(curZone.Pos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
