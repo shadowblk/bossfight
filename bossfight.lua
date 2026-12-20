@@ -2,7 +2,7 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 local Window = Rayfield:CreateWindow({
 	Name = "Glacier Guardian Helper",
 	LoadingTitle = "Glacier Guardian Helper",
-	LoadingSubtitle = "auto skip/start + dodge",
+	LoadingSubtitle = "finish-triggered skip/start + dodge",
 	ConfigurationSaving = { Enabled = false },
 	KeySystem = false,
 })
@@ -22,7 +22,7 @@ local POST_DODGE_HOLD  = 0.2
 local TP_COOLDOWN      = 0.12
 local ZONE_HEIGHT_PAD  = 3
 local AOE_GAP          = 10
-local AUTO_START_DELAY = 5     -- seconds between auto StartMinigame attempts
+local FINISH_WAIT      = 1.0   -- wait after FinishMinigame before skip+start
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -39,12 +39,12 @@ local attacks = {}
 local ringWidth = RING_WIDTH.Easy
 
 local selectedDifficulty = "Easy"
-local autoDodge = true          -- starts ON
-local autoStart = true          -- starts ON
+local autoDodge = true
+local autoStart = true
 local currentZoneId = nil
 local lastTp = 0
 local dodgeUntil = 0
-local autoStartThread = nil
+local finishThread = nil
 
 local function now() return workspace:GetServerTimeNow() end
 local function toVec3(v)
@@ -204,35 +204,29 @@ local function pickDestFor(atk, twoZones, hrp)
 	return hrp.Position + away.Unit * 30, "runaway"
 end
 
--- ===== AUTO SKIP + START LOOP =====
-local function startAutoLoop()
-	if autoStartThread then task.cancel(autoStartThread) end
-	autoStartThread = task.spawn(function()
-		while autoStart do
-			Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
-			task.wait(0.5)
-			Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
-			for _ = 1, AUTO_START_DELAY * 10 do
-				task.wait(0.1)
-				if not autoStart then return end
-			end
-		end
+-- ===== FINISH-TRIGGERED SKIP + START =====
+local function triggerSkipAndStart()
+	if finishThread then task.cancel(finishThread) end
+	finishThread = task.spawn(function()
+		task.wait(FINISH_WAIT)
+		if not autoStart then return end
+		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
+		task.wait(0.5)
+		Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
 	end)
-end
-
-local function stopAutoLoop()
-	autoStart = false
-	if autoStartThread then
-		task.cancel(autoStartThread)
-		autoStartThread = nil
-	end
 end
 
 -- ===== LISTENER =====
 Remote.OnClientEvent:Connect(function(name, ...)
 	local args = { ... }
 
-	if name == "BossZone" then
+	if name == "FinishMinigame" then
+		-- Server finished a minigame -> wait 1s then skip+start
+		if autoStart then
+			triggerSkipAndStart()
+		end
+
+	elseif name == "BossZone" then
 		local id, posArg, radius, startT, endT, replacedId = args[1], args[2], args[3], args[4], args[5], args[6]
 		if id == nil then return end
 		local pos = toVec3(posArg)
@@ -306,15 +300,10 @@ Tab:CreateButton({
 })
 
 Tab:CreateToggle({
-	Name = "Auto Skip & Start (loop)",
+	Name = "Auto Skip & Start (on Finish)",
 	CurrentValue = true,
 	Callback = function(v)
-		if v then
-			autoStart = true
-			startAutoLoop()
-		else
-			stopAutoLoop()
-		end
+		autoStart = v
 	end,
 })
 
@@ -433,8 +422,3 @@ task.spawn(function()
 		task.wait(0.1)
 	end
 end)
-
--- ===== BOOT =====
-if autoStart then
-	startAutoLoop()
-end
