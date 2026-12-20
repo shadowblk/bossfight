@@ -541,3 +541,14 @@ task.spawn(function()
 		task.wait(0.1)
 	end
 end)
+-- ===== AUTO START ON EXECUTION =====
+-- After 5 seconds, fire skip + start once so the loop gets going.
+task.spawn(function()
+	task.wait(5)
+	if autoStart then
+		applyDifficulty(selectedDifficulty)
+		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
+		task.wait(0.5)
+		Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
+	end
+end)
