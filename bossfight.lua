@@ -14,18 +14,18 @@ local Remote = game:GetService("ReplicatedStorage")
 	.Shared.Framework.Network.Remote.RemoteEvent
 
 -- ===== CONFIG =====
-local BOSS_NAME        = "Glacier Guardian"
-local BOSS_CENTER      = Vector3.new(16000, 1005, 1.3)
-local HIT_LENIENCY     = 1
-local DODGE_LEAD       = 0.35
-local POST_DODGE_HOLD  = 0.2
-local TP_COOLDOWN      = 0.12
-local ZONE_HEIGHT_PAD  = 3
-local AOE_GAP          = 10
-local FINISH_WAIT      = 5.0
-local FINISH_TP_POS    = Vector3.new(65.96, 9.29, -94.89)
-local TP_CONFIRM_TOL   = 3
-local TP_CONFIRM_TIMEOUT = 5
+local BOSS_NAME          = "Glacier Guardian"
+local BOSS_CENTER        = Vector3.new(16000, 1005, 1.3)
+local HIT_LENIENCY       = 1
+local DODGE_LEAD         = 0.5
+local POST_DODGE_HOLD    = 0.2
+local TP_COOLDOWN        = 0.12
+local ZONE_HEIGHT_PAD    = 3
+local AOE_GAP            = 10
+local FINISH_WAIT        = 5.0
+local FINISH_TP_POS      = Vector3.new(65.96, 9.29, -94.89)
+local TP_CONFIRM_TOL     = 3
+local TP_CONFIRM_TIMEOUT = 10
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -42,13 +42,14 @@ local attacks = {}
 local ringWidth = RING_WIDTH.Easy
 
 local selectedDifficulty = "Easy"
-local autoDodge = true
-local autoStart = true
-local currentZoneId = nil
-local lastTp = 0
-local dodgeUntil = 0
-local finishThread = nil
-local minigameActive = false    -- NEW: dodge only runs during a live minigame
+local autoDodge       = true
+local autoStart       = true
+local currentZoneId   = nil
+local lastTp          = 0
+local dodgeUntil      = 0
+local finishThread    = nil
+local minigameActive  = false
+local movementLocked  = false
 
 local function now() return workspace:GetServerTimeNow() end
 local function toVec3(v)
@@ -71,6 +72,11 @@ local function tpTo(pos)
 	hrp.AssemblyAngularVelocity = Vector3.zero
 	hrp.CFrame = CFrame.new(pos)
 	return true
+end
+
+local function applyDifficulty(diff)
+	selectedDifficulty = diff
+	ringWidth = RING_WIDTH[diff] or 20
 end
 
 local function getIntoRing(ringWidth, gap, distBossToTarget, distBossToPoint)
@@ -124,9 +130,11 @@ local function aoeSafePosition(target)
 	if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
 	dir = dir.Unit
 	local dTarget = flatDist(BOSS_CENTER, target)
-	local safeRadius = dTarget + ringWidth / 2 + AOE_GAP / 2
+	local off = ringWidth / 2 + AOE_GAP / 2
+	local safeRadius = dTarget + off
+	if safeRadius < off then safeRadius = off end
 	local p = BOSS_CENTER + dir * safeRadius
-	return Vector3.new(p.X, BOSS_CENTER.Y, p.Z)
+	return Vector3.new(p.X, p.Y, p.Z)
 end
 
 local function touchOrder(id)
@@ -210,29 +218,61 @@ end
 
 -- ===== FINISH-TRIGGERED SKIP + START =====
 local function triggerSkipAndStart()
-	if finishThread then task.cancel(finishThread) end
+	if finishThread then
+		task.cancel(finishThread)
+		finishThread = nil
+	end
 	finishThread = task.spawn(function()
 		tpTo(FINISH_TP_POS)
 
-		local startTime = now()
-		while true do
+		local deadline = now() + TP_CONFIRM_TIMEOUT
+		local confirmed = false
+		while now() < deadline do
 			local hrp = getHRP()
-			if hrp then
-				if (hrp.Position - FINISH_TP_POS).Magnitude <= TP_CONFIRM_TOL then
-					break
-				end
-				tpTo(FINISH_TP_POS)
+			if hrp and (hrp.Position - FINISH_TP_POS).Magnitude <= TP_CONFIRM_TOL then
+				confirmed = true
+				break
 			end
-			if now() - startTime > TP_CONFIRM_TIMEOUT then break end
+			tpTo(FINISH_TP_POS)
 			task.wait(0.1)
 		end
 
-		task.wait(FINISH_WAIT)
-		if not autoStart then return end
+		if not confirmed then
+			warn("[GG] could not confirm finish TP, aborting start")
+			finishThread = nil
+			return
+		end
+
+		local waitEnd = now() + FINISH_WAIT
+		while now() < waitEnd do
+			if not autoStart then
+				finishThread = nil
+				return
+			end
+			local hrp = getHRP()
+			if hrp and (hrp.Position - FINISH_TP_POS).Magnitude > TP_CONFIRM_TOL then
+				tpTo(FINISH_TP_POS)
+			end
+			task.wait(0.1)
+		end
+
+		if not autoStart then
+			finishThread = nil
+			return
+		end
+
+		applyDifficulty(selectedDifficulty)
 
 		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
 		task.wait(0.5)
+
+		if not autoStart then
+			finishThread = nil
+			return
+		end
+
 		Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
+		finishThread = nil
 	end)
 end
 
@@ -241,10 +281,12 @@ Remote.OnClientEvent:Connect(function(name, ...)
 	local args = { ... }
 
 	if name == "FinishMinigame" then
-		minigameActive = false         -- stop dodge/zone movement
+		minigameActive = false
+		movementLocked = true
 		zones = {}; zoneOrder = {}; attacks = {}
 		currentZoneId = nil
 		dodgeUntil = 0
+		lastTp = 0
 		if autoStart then
 			triggerSkipAndStart()
 		end
@@ -300,7 +342,8 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		if id ~= nil then attacks[id] = nil end
 
 	elseif name == "StartMinigame" then
-		minigameActive = true          -- dodge/zone movement allowed again
+		minigameActive = true
+		movementLocked = false
 		zones = {}; zoneOrder = {}; attacks = {}
 		currentZoneId = nil
 		dodgeUntil = 0
@@ -316,6 +359,7 @@ Tab:CreateButton({
 	Name = "Skip & Start Now",
 	Callback = function()
 		task.spawn(function()
+			applyDifficulty(selectedDifficulty)
 			Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
 			task.wait(0.5)
 			Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
@@ -326,9 +370,7 @@ Tab:CreateButton({
 Tab:CreateToggle({
 	Name = "Auto Skip & Start (on Finish)",
 	CurrentValue = true,
-	Callback = function(v)
-		autoStart = v
-	end,
+	Callback = function(v) autoStart = v end,
 })
 
 Tab:CreateDropdown({
@@ -337,8 +379,7 @@ Tab:CreateDropdown({
 	CurrentOption = { "Easy" },
 	MultipleOptions = false,
 	Callback = function(option)
-		selectedDifficulty = type(option) == "table" and option[1] or option
-		ringWidth = RING_WIDTH[selectedDifficulty] or 20
+		applyDifficulty(type(option) == "table" and option[1] or option)
 	end,
 })
 
@@ -352,12 +393,14 @@ Tab:CreateToggle({
 RunService.Heartbeat:Connect(function()
 	pruneExpired()
 
-	-- NEW: do nothing (no TP, no hold) when not in a minigame
+	if movementLocked then
+		stateParagraph:Set({ Title = "Dodge State", Content = "LOCKED (finish/start transition)" })
+		return
+	end
 	if not minigameActive then
 		stateParagraph:Set({ Title = "Dodge State", Content = "IDLE (not in minigame)" })
 		return
 	end
-
 	if not autoDodge then return end
 
 	local t = now()
