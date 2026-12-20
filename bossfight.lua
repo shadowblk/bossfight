@@ -2,7 +2,7 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 local Window = Rayfield:CreateWindow({
 	Name = "Glacier Guardian Helper",
 	LoadingTitle = "Glacier Guardian Helper",
-	LoadingSubtitle = "finish-triggered skip/start + dodge",
+	LoadingSubtitle = "dodge + finish skip/start + click spam",
 	ConfigurationSaving = { Enabled = false },
 	KeySystem = false,
 })
@@ -26,6 +26,7 @@ local FINISH_WAIT        = 5.0
 local FINISH_TP_POS      = Vector3.new(65.96, 9.29, -94.89)
 local TP_CONFIRM_TOL     = 3
 local TP_CONFIRM_TIMEOUT = 10
+local CLICK_INTERVAL     = 0.3    -- BossClick spam every 0.3s
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -44,10 +45,13 @@ local ringWidth = RING_WIDTH.Easy
 local selectedDifficulty = "Easy"
 local autoDodge       = true
 local autoStart       = true
+local autoClick       = true
 local currentZoneId   = nil
 local lastTp          = 0
 local dodgeUntil      = 0
 local finishThread    = nil
+local clickThread     = nil
+local clickCount      = 0
 local minigameActive  = false
 local movementLocked  = false
 
@@ -216,6 +220,29 @@ local function pickDestFor(atk, twoZones, hrp)
 	return hrp.Position + away.Unit * 30, "runaway"
 end
 
+-- ===== BOSS CLICK SPAM =====
+local function startClicks()
+	if clickThread then
+		task.cancel(clickThread)
+		clickThread = nil
+	end
+	clickThread = task.spawn(function()
+		while autoClick and minigameActive and not movementLocked do
+			clickCount = clickCount + 1
+			Remote:FireServer("BossClick", clickCount)
+			task.wait(CLICK_INTERVAL)
+		end
+		clickThread = nil
+	end)
+end
+
+local function stopClicks()
+	if clickThread then
+		task.cancel(clickThread)
+		clickThread = nil
+	end
+end
+
 -- ===== FINISH-TRIGGERED SKIP + START =====
 local function triggerSkipAndStart()
 	if finishThread then
@@ -283,6 +310,7 @@ Remote.OnClientEvent:Connect(function(name, ...)
 	if name == "FinishMinigame" then
 		minigameActive = false
 		movementLocked = true
+		stopClicks()
 		zones = {}; zoneOrder = {}; attacks = {}
 		currentZoneId = nil
 		dodgeUntil = 0
@@ -347,6 +375,10 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		zones = {}; zoneOrder = {}; attacks = {}
 		currentZoneId = nil
 		dodgeUntil = 0
+		clickCount = 0
+		if autoClick then
+			startClicks()
+		end
 	end
 end)
 
@@ -387,6 +419,19 @@ Tab:CreateToggle({
 	Name = "Auto Dodge",
 	CurrentValue = true,
 	Callback = function(v) autoDodge = v end,
+})
+
+Tab:CreateToggle({
+	Name = "Auto BossClick Spam (0.3s)",
+	CurrentValue = true,
+	Callback = function(v)
+		autoClick = v
+		if v and minigameActive and not movementLocked then
+			startClicks()
+		elseif not v then
+			stopClicks()
+		end
+	end,
 })
 
 -- ===== MAIN LOOP =====
