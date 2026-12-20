@@ -2,7 +2,7 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 local Window = Rayfield:CreateWindow({
 	Name = "Glacier Guardian Helper",
 	LoadingTitle = "Glacier Guardian Helper",
-	LoadingSubtitle = "dodge + finish skip/start + click spam",
+	LoadingSubtitle = "fixed BossUtil dodges + finish skip/start + click spam",
 	ConfigurationSaving = { Enabled = false },
 	KeySystem = false,
 })
@@ -17,8 +17,8 @@ local Remote = game:GetService("ReplicatedStorage")
 local BOSS_NAME          = "Glacier Guardian"
 local BOSS_CENTER        = Vector3.new(16000, 1005, 1.3)
 local HIT_LENIENCY       = 1
-local DODGE_LEAD         = 0.5
-local POST_DODGE_HOLD    = 0.2
+local DODGE_LEAD         = 1.6
+local POST_DODGE_HOLD    = 0.25
 local TP_COOLDOWN        = 0.12
 local ZONE_HEIGHT_PAD    = 3
 local AOE_GAP            = 10
@@ -84,7 +84,9 @@ local function applyDifficulty(diff)
 end
 
 local function getIntoRing(rw, gap, distBossToTarget, distBossToPoint)
-	return (distBossToPoint - distBossToTarget + rw / 2) % (rw + gap)
+	local period = rw + gap
+	if period <= 0 then return 0 end
+	return (distBossToPoint - distBossToTarget + rw / 2) % period
 end
 
 local function isInsideAttack(atk, testPos)
@@ -94,22 +96,21 @@ local function isInsideAttack(atk, testPos)
 	local boss = BOSS_CENTER
 	local target = atk.Target or boss
 	local facing = atk.Facing or Vector3.new(0, 0, 1)
-	local origin = boss
-	if shape.At == "Target" then origin = target end
+	local origin = (shape.At == "Target") and target or boss
 
 	if shape.Kind == "Circle" then
-		return flatDist(testPos, origin) <= shape.Radius - HIT_LENIENCY
+		return flatDist(testPos, origin) <= math.max(0, shape.Radius - HIT_LENIENCY)
 
 	elseif shape.Kind == "Rings" then
 		local dBossTgt = flatDist(boss, target)
 		local dBossPt  = flatDist(boss, testPos)
 		local into = getIntoRing(ringWidth, shape.Gap, dBossTgt, dBossPt)
-		return into >= HIT_LENIENCY and into <= ringWidth - HIT_LENIENCY
+		return into >= HIT_LENIENCY and into <= (ringWidth - HIT_LENIENCY)
 
 	elseif shape.Kind == "Cone" then
 		local off = flat(testPos - origin)
 		local d = off.Magnitude
-		if d > shape.Radius - HIT_LENIENCY then return false end
+		if d > math.max(0, shape.Radius - HIT_LENIENCY) then return false end
 		if d < 1 then return true end
 		local dir = flat(facing)
 		if dir.Magnitude < 1e-3 then return true end
@@ -123,22 +124,43 @@ local function isInsideAttack(atk, testPos)
 		dir = dir.Unit
 		local along = off:Dot(dir)
 		local lateral = off:Dot(dir:Cross(Vector3.new(0, 1, 0)))
-		return along >= 0 and along <= shape.Length - HIT_LENIENCY
-			and math.abs(lateral) <= shape.Width / 2 - HIT_LENIENCY
+		return along >= 0 and along <= math.max(0, shape.Length - HIT_LENIENCY)
+			and math.abs(lateral) <= math.max(0, shape.Width / 2 - HIT_LENIENCY)
 	end
 	return false
 end
 
-local function aoeSafePosition(target)
-	local dir = flat(target - BOSS_CENTER)
-	if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
-	dir = dir.Unit
-	local dTarget = flatDist(BOSS_CENTER, target)
-	local off = ringWidth / 2 + AOE_GAP / 2
-	local safeRadius = dTarget + off
-	if safeRadius < off then safeRadius = off end
-	local p = BOSS_CENTER + dir * safeRadius
-	return Vector3.new(p.X, p.Y, p.Z)
+local function aoeSafePosition(atk, twoZones, hrp)
+	-- 1) Prefer an active BossZone outside the AOE rings
+	for _, e in ipairs(twoZones) do
+		if not isInsideAttack(atk, e.z.Pos) then
+			return e.z.Pos, ("AOE zone #%s"):format(tostring(e.id)), e.id
+		end
+	end
+
+	-- 2) Sample radii around BOSS_CENTER along the player's angle (and fallback angles) to find a true gap
+	local baseDir = flat(hrp.Position - BOSS_CENTER)
+	if baseDir.Magnitude < 1 then
+		baseDir = atk.Target and flat(atk.Target - BOSS_CENTER) or Vector3.new(1, 0, 0)
+	end
+	if baseDir.Magnitude < 1e-3 then baseDir = Vector3.new(1, 0, 0) end
+	baseDir = baseDir.Unit
+
+	local angles = { 0, 0.4, -0.4, 0.9, -0.9, 1.6, -1.6, math.pi }
+	local radii = { 4, 12, 20, 28, 36, 44, 52, 60, 70, 82 }
+
+	for _, ang in ipairs(angles) do
+		local c, s = math.cos(ang), math.sin(ang)
+		local dir = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
+		for _, r in ipairs(radii) do
+			local candidate = Vector3.new(BOSS_CENTER.X + dir.X * r, BOSS_CENTER.Y, BOSS_CENTER.Z + dir.Z * r)
+			if not isInsideAttack(atk, candidate) then
+				return candidate, ("AOE gap r=%.0f"):format(r), nil
+			end
+		end
+	end
+
+	return Vector3.new(BOSS_CENTER.X + baseDir.X * 65, BOSS_CENTER.Y, BOSS_CENTER.Z + baseDir.Z * 65), "AOE outer", nil
 end
 
 local function touchOrder(id)
@@ -163,7 +185,7 @@ local function pruneExpired()
 		end
 	end
 	for id, a in pairs(attacks) do
-		if a.HitAt and t > a.HitAt + 0.5 then attacks[id] = nil end
+		if a.HitAt and t > a.HitAt + 0.6 then attacks[id] = nil end
 	end
 end
 
@@ -181,28 +203,36 @@ local function getTwoZones()
 	return out
 end
 
-local function getSoonestAttack()
-	local t = now()
-	local best = nil
+local function getActiveAttacks(t)
+	local list = {}
 	for _, a in pairs(attacks) do
-		if not a.HitAt or t <= a.HitAt + 0.5 then
-			if not best or (a.HitAt or math.huge) < (best.HitAt or math.huge) then
-				best = a
-			end
+		if not a.HitAt or t <= a.HitAt + 0.6 then
+			table.insert(list, a)
 		end
 	end
-	return best
+	table.sort(list, function(a, b)
+		return (a.HitAt or math.huge) < (b.HitAt or math.huge)
+	end)
+	return list
 end
 
-local function pickDestFor(atk, twoZones, hrp)
-	if atk.Attack == "AOE" and atk.Target then
-		local safePos = aoeSafePosition(atk.Target)
-		return safePos, ("AOE safeR=%.0f"):format(flatDist(BOSS_CENTER, safePos))
+local function anyAttackHits(activeList, pos)
+	for _, a in ipairs(activeList) do
+		if isInsideAttack(a, pos) then
+			return true
+		end
+	end
+	return false
+end
+
+local function pickDestFor(atk, activeList, twoZones, hrp)
+	if atk.Attack == "AOE" then
+		return aoeSafePosition(atk, twoZones, hrp)
 	end
 
 	local safeZones = {}
 	for _, e in ipairs(twoZones) do
-		if not isInsideAttack(atk, e.z.Pos) then
+		if not anyAttackHits(activeList, e.z.Pos) then
 			table.insert(safeZones, e)
 		end
 	end
@@ -212,12 +242,23 @@ local function pickDestFor(atk, twoZones, hrp)
 			local d = flatDist(hrp.Position, e.z.Pos)
 			if d < bd then best, bd = e, d end
 		end
-		return best.z.Pos, ("zone #%s"):format(tostring(best.id))
+		return best.z.Pos, ("zone #%s"):format(tostring(best.id)), best.id
+	end
+
+	-- Fallback: pick the zone farthest from attack target if both overlap
+	if #twoZones > 0 then
+		local best, bd = twoZones[1], -1
+		local ref = atk.Target or BOSS_CENTER
+		for _, e in ipairs(twoZones) do
+			local d = flatDist(e.z.Pos, ref)
+			if d > bd then best, bd = e, d end
+		end
+		return best.z.Pos, ("far zone #%s"):format(tostring(best.id)), best.id
 	end
 
 	local away = flat(hrp.Position - (atk.Target or BOSS_CENTER))
 	if away.Magnitude < 1 then away = Vector3.new(1, 0, 0) end
-	return hrp.Position + away.Unit * 30, "runaway"
+	return hrp.Position + away.Unit * 30, "runaway", nil
 end
 
 -- ===== BOSS CLICK SPAM =====
@@ -289,16 +330,11 @@ local function triggerSkipAndStart()
 		end
 
 		applyDifficulty(selectedDifficulty)
-
 		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
 		task.wait(0.5)
-
-		if not autoStart then
-			finishThread = nil
-			return
+		if autoStart then
+			Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
 		end
-
-		Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
 		finishThread = nil
 	end)
 end
@@ -343,17 +379,10 @@ Remote.OnClientEvent:Connect(function(name, ...)
 	elseif name == "BossAttack" then
 		local list = args[1]
 		if type(list) ~= "table" then return end
-		local arr
-		if list[1] and type(list[1]) == "table" then
-			arr = list
-		elseif list.Id or list.Attack then
-			arr = { list }
-		else
-			return
-		end
+		local arr = (list[1] and type(list[1]) == "table") and list or { list }
 		for _, d in ipairs(arr) do
 			if type(d) == "table" and (d.Id or d.Attack) then
-				local id = d.Id or (#attacks + 1)
+				local id = d.Id or ("atk_" .. tostring(d.Attack))
 				attacks[id] = {
 					Id = id,
 					Attack = d.Attack,
@@ -457,9 +486,11 @@ RunService.Heartbeat:Connect(function()
 		currentZoneId = twoZones[#twoZones].id
 	end
 
+	local activeList = getActiveAttacks(t)
+	local soonest = activeList[1]
+
 	if t < dodgeUntil then
-		local upcoming = getSoonestAttack()
-		local upcomingRem = upcoming and upcoming.HitAt and (upcoming.HitAt - t) or math.huge
+		local upcomingRem = soonest and soonest.HitAt and (soonest.HitAt - t) or math.huge
 		if upcomingRem > DODGE_LEAD then
 			stateParagraph:Set({
 				Title = "Dodge State",
@@ -469,24 +500,26 @@ RunService.Heartbeat:Connect(function()
 		end
 	end
 
-	local atk = getSoonestAttack()
-	if atk then
-		local rem = atk.HitAt and (atk.HitAt - t) or 0
-		if rem <= DODGE_LEAD and rem > -0.05 then
+	if soonest then
+		local rem = soonest.HitAt and (soonest.HitAt - t) or 0
+		if rem <= DODGE_LEAD and rem > -0.25 then
 			local myPos = hrp.Position
 			local curZone = currentZoneId and zones[currentZoneId] or nil
-			local needsMove = isInsideAttack(atk, myPos)
-				or (curZone and isInsideAttack(atk, curZone.Pos))
+			local needsMove = anyAttackHits(activeList, myPos)
+				or (curZone and anyAttackHits(activeList, curZone.Pos))
 
 			if needsMove then
-				local dest, why = pickDestFor(atk, twoZones, hrp)
+				local dest, why, newZoneId = pickDestFor(soonest, activeList, twoZones, hrp)
+				if newZoneId then
+					currentZoneId = newZoneId
+				end
 				if dest and (t - lastTp) >= TP_COOLDOWN then
 					tpTo(dest + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
 					lastTp = t
-					dodgeUntil = (atk.HitAt or t) + POST_DODGE_HOLD
+					dodgeUntil = (soonest.HitAt or t) + POST_DODGE_HOLD
 					stateParagraph:Set({
 						Title = "Dodge State",
-						Content = ("%s -> %s (hold %.2fs)"):format(atk.Attack, why, dodgeUntil - t),
+						Content = ("%s -> %s (hold %.2fs)"):format(tostring(soonest.Attack), why, dodgeUntil - t),
 					})
 				end
 				return
@@ -529,7 +562,7 @@ task.spawn(function()
 			})
 		end
 
-		local atk = getSoonestAttack()
+		local atk = getActiveAttacks(now())[1]
 		if atk then
 			local rem = atk.HitAt and (atk.HitAt - now()) or 0
 			attackParagraph:Set({
@@ -549,10 +582,12 @@ end)
 -- ===== AUTO START ON EXECUTION =====
 task.spawn(function()
 	task.wait(5)
-	if autoStart then
+	if autoStart and not minigameActive and not movementLocked then
 		applyDifficulty(selectedDifficulty)
 		Remote:FireServer("SkipMinigameCooldown", BOSS_NAME)
 		task.wait(0.5)
-		Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
+		if autoStart and not minigameActive and not movementLocked then
+			Remote:FireServer("StartMinigame", BOSS_NAME, selectedDifficulty)
+		end
 	end
 end)
