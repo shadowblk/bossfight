@@ -15,7 +15,7 @@ local Remote = game:GetService("ReplicatedStorage")
 
 -- ===== CONFIG =====
 local BOSS_NAME          = "Glacier Guardian"
-local BOSS_CENTER        = Vector3.new(16000, 1005, 1.3)   -- fallback if Barrier not found
+local BOSS_CENTER        = Vector3.new(16000, 1005, 1.3)
 local HIT_LENIENCY       = 1
 local DODGE_LEAD         = 0.5
 local POST_DODGE_HOLD    = 0.2
@@ -27,7 +27,6 @@ local FINISH_TP_POS      = Vector3.new(65.96, 9.29, -94.89)
 local TP_CONFIRM_TOL     = 3
 local TP_CONFIRM_TIMEOUT = 10
 local CLICK_INTERVAL     = 0.3
-local DEBUG_DODGE        = true
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -55,23 +54,6 @@ local clickThread     = nil
 local clickCount      = 0
 local minigameActive  = false
 local movementLocked  = false
-
--- ===== RUNTIME BOSS CENTER =====
-local bossCenter = BOSS_CENTER
-local function updateBossCenter()
-	-- Find the Barrier part of the active arena
-	for _, d in ipairs(workspace:GetDescendants()) do
-		if d:IsA("BasePart") and d.Name == "Barrier" then
-			local bc = Vector3.new(d.Position.X, bossCenter.Y, d.Position.Z)
-			if (bc - bossCenter).Magnitude > 1 then
-				bossCenter = bc
-			end
-			return true
-		end
-	end
-	return false
-end
--- =============================
 
 local function now() return workspace:GetServerTimeNow() end
 local function toVec3(v)
@@ -109,7 +91,7 @@ local function isInsideAttack(atk, testPos)
 	local shape = SHAPES[atk.Attack]
 	if not shape then return false end
 
-	local boss = bossCenter
+	local boss = BOSS_CENTER
 	local target = atk.Target or boss
 	local facing = atk.Facing or Vector3.new(0, 0, 1)
 	local origin = boss
@@ -148,28 +130,15 @@ local function isInsideAttack(atk, testPos)
 end
 
 local function aoeSafePosition(target)
-	local dir = flat(target - bossCenter)
+	local dir = flat(target - BOSS_CENTER)
 	if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
 	dir = dir.Unit
-	local dTarget = flatDist(bossCenter, target)
+	local dTarget = flatDist(BOSS_CENTER, target)
 	local off = ringWidth / 2 + AOE_GAP / 2
 	local safeRadius = dTarget + off
 	if safeRadius < off then safeRadius = off end
-	local p = bossCenter + dir * safeRadius
+	local p = BOSS_CENTER + dir * safeRadius
 	return Vector3.new(p.X, p.Y, p.Z)
-end
-
-local function isSafeFromAll(pos)
-	local t = now()
-	for id, a in pairs(attacks) do
-		local rem = a.HitAt and (a.HitAt - t) or math.huge
-		if rem > -0.05 and rem <= DODGE_LEAD + 0.3 then
-			if isInsideAttack(a, pos) then
-				return false, a
-			end
-		end
-	end
-	return true
 end
 
 local function touchOrder(id)
@@ -228,24 +197,12 @@ end
 local function pickDestFor(atk, twoZones, hrp)
 	if atk.Attack == "AOE" and atk.Target then
 		local safePos = aoeSafePosition(atk.Target)
-		local safe, blocker = isSafeFromAll(safePos)
-		if safe then
-			return safePos, ("AOE safeR=%.0f"):format(flatDist(bossCenter, safePos))
-		end
-		-- Fallback: try the opposite side
-		local dir = flat(atk.Target - bossCenter)
-		if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
-		dir = dir.Unit
-		local dTarget = flatDist(bossCenter, atk.Target)
-		local off = ringWidth / 2 + AOE_GAP / 2
-		local p = bossCenter - dir * (dTarget + off)
-		return Vector3.new(p.X, p.Y, p.Z), ("AOE oppR blocked by %s"):format(tostring(blocker and blocker.Attack))
+		return safePos, ("AOE safeR=%.0f"):format(flatDist(BOSS_CENTER, safePos))
 	end
 
 	local safeZones = {}
 	for _, e in ipairs(twoZones) do
-		local safe = isSafeFromAll(e.z.Pos)
-		if safe then
+		if not isInsideAttack(atk, e.z.Pos) then
 			table.insert(safeZones, e)
 		end
 	end
@@ -258,7 +215,7 @@ local function pickDestFor(atk, twoZones, hrp)
 		return best.z.Pos, ("zone #%s"):format(tostring(best.id))
 	end
 
-	local away = flat(hrp.Position - (atk.Target or bossCenter))
+	local away = flat(hrp.Position - (atk.Target or BOSS_CENTER))
 	if away.Magnitude < 1 then away = Vector3.new(1, 0, 0) end
 	return hrp.Position + away.Unit * 30, "runaway"
 end
@@ -419,7 +376,6 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		currentZoneId = nil
 		dodgeUntil = 0
 		clickCount = 0
-		updateBossCenter()
 		if autoClick then
 			startClicks()
 		end
@@ -501,7 +457,6 @@ RunService.Heartbeat:Connect(function()
 		currentZoneId = twoZones[#twoZones].id
 	end
 
-	-- dodgeUntil no longer blocks a NEW imminent attack
 	if t < dodgeUntil then
 		local upcoming = getSoonestAttack()
 		local upcomingRem = upcoming and upcoming.HitAt and (upcoming.HitAt - t) or math.huge
@@ -533,16 +488,6 @@ RunService.Heartbeat:Connect(function()
 						Title = "Dodge State",
 						Content = ("%s -> %s (hold %.2fs)"):format(atk.Attack, why, dodgeUntil - t),
 					})
-					if DEBUG_DODGE then
-						print(("[GG] ATK=%s rem=%.2f myPos=(%.0f,%.0f,%.0f) curZone=%s insideMe=%s insideZone=%s bossCenter=(%.0f,%.0f,%.0f)"):format(
-							atk.Attack, rem,
-							myPos.X, myPos.Y, myPos.Z,
-							tostring(currentZoneId),
-							tostring(isInsideAttack(atk, myPos)),
-							tostring(curZone and isInsideAttack(atk, curZone.Pos) or false),
-							bossCenter.X, bossCenter.Y, bossCenter.Z
-						))
-					end
 				end
 				return
 			end
