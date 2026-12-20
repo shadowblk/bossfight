@@ -22,7 +22,7 @@ local POST_DODGE_HOLD  = 0.2
 local TP_COOLDOWN      = 0.12
 local ZONE_HEIGHT_PAD  = 3
 local AOE_GAP          = 10
-local FINISH_WAIT      = 1.0   -- wait after FinishMinigame before skip+start
+local FINISH_WAIT      = 5.0   -- wait after FinishMinigame before skip+start
 -- ================
 
 local RING_WIDTH = { Easy = 20, Medium = 24, Hard = 28, Insane = 32, Demon = 32 }
@@ -221,7 +221,6 @@ Remote.OnClientEvent:Connect(function(name, ...)
 	local args = { ... }
 
 	if name == "FinishMinigame" then
-		-- Server finished a minigame -> wait 1s then skip+start
 		if autoStart then
 			triggerSkipAndStart()
 		end
