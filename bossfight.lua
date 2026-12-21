@@ -16,6 +16,7 @@ local Remote = game:GetService("ReplicatedStorage")
 -- ===== CONFIG =====
 local BOSS_NAME              = "Glacier Guardian"
 local BOSS_CENTER            = Vector3.new(16000, 1005, 1.3)
+local MAX_ARENA_RADIUS       = 72      -- updated at runtime from Barrier.Size.Z/2
 local HIT_LENIENCY           = 1
 local DODGE_LEAD             = 1.75
 local AOE_DODGE_LEAD         = 2.0
@@ -26,8 +27,8 @@ local TP_COOLDOWN            = 0.12
 local ZONE_HEIGHT_PAD        = 2.5
 local AOE_GAP                = 10
 local AOE_GAP_BIAS           = 2.0
-local SIDEWAY_SAFE_DIST      = 85      -- 75-stud cone radius + 10 base buffer
-local SIDEWAY_EXTRA_BUFFER   = 8       -- extra safety studs beyond base
+local SIDEWAY_SAFE_DIST      = 85
+local SIDEWAY_EXTRA_BUFFER   = 8
 local MIN_SAFE_RADIUS        = 8
 local FINISH_WAIT            = 5.0
 local FINISH_TP_POS          = Vector3.new(65.96, 9.29, -94.89)
@@ -64,9 +65,6 @@ local clickCount      = 0
 local minigameActive  = false
 local movementLocked  = false
 
--- Runtime boss center — starts at BOSS_CENTER, updated on StartMinigame
--- only if a Barrier part is found within 60 studs of the hardcoded centre
--- (avoids picking barriers from other arenas).
 local bossCenter = BOSS_CENTER
 
 local function updateBossCenter()
@@ -80,6 +78,28 @@ local function updateBossCenter()
 		end
 	end
 	return false
+end
+
+local function updateArenaRadius()
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("BasePart") and d.Name == "Barrier" then
+			local bx, bz = d.Position.X, d.Position.Z
+			if math.abs(bx - BOSS_CENTER.X) < 60 and math.abs(bz - BOSS_CENTER.Z) < 60 then
+				MAX_ARENA_RADIUS = math.max(20, d.Size.Z / 2 - 3)
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function clampToArena(p)
+	local off = flat(p - bossCenter)
+	if off.Magnitude > MAX_ARENA_RADIUS then
+		off = off.Unit * MAX_ARENA_RADIUS
+		return Vector3.new(bossCenter.X + off.X, p.Y, bossCenter.Z + off.Z)
+	end
+	return p
 end
 
 local function now() return workspace:GetServerTimeNow() end
@@ -256,7 +276,7 @@ local function aoeSafePosition(atk, twoZones, hrp)
 			r = math.max(MIN_SAFE_RADIUS, r)
 			local cand = Vector3.new(bossCenter.X + dir.X * r, bossCenter.Y, bossCenter.Z + dir.Z * r)
 			if not isInsideAttack(atk, cand) then
-				return cand, ("AOE gap r=%.0f ang=%.2f"):format(r, ang), nil
+				return clampToArena(cand), ("AOE gap r=%.0f ang=%.2f"):format(r, ang), nil
 			end
 		end
 	end
@@ -266,7 +286,7 @@ local function aoeSafePosition(atk, twoZones, hrp)
 		bossCenter.Y,
 		bossCenter.Z + baseDir.Z * (safeDist + 30)
 	)
-	return fallback, ("AOE outer r=%.0f"):format(safeDist + 30), nil
+	return clampToArena(fallback), ("AOE outer r=%.0f"):format(safeDist + 30), nil
 end
 
 local function sidewaySafePosition(atk, twoZones, hrp)
@@ -299,7 +319,7 @@ local function sidewaySafePosition(atk, twoZones, hrp)
 		)
 	end
 
-	return dest, ("Sideway behind r=%.0f"):format(flatDist(dest, bossCenter)), nil
+	return clampToArena(dest), ("Sideway behind r=%.0f"):format(flatDist(dest, bossCenter)), nil
 end
 
 -- ===== BOSS CLICK SPAM =====
@@ -422,15 +442,14 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		currentZoneId = nil
 		holdUntil = 0; holdPos = nil; holdReason = nil
 		clickCount = 0
-		-- Sync difficulty from the server payload if it echoes one
 		local payload = args[1]
 		if type(payload) == "table" and payload.Difficulty then
 			applyDifficulty(payload.Difficulty)
 		else
 			applyDifficulty(selectedDifficulty)
 		end
-		-- Try to pick up the actual arena barrier for ring math
 		updateBossCenter()
+		updateArenaRadius()
 		if autoClick then startClicks() end
 	end
 end)
@@ -503,20 +522,57 @@ RunService.Heartbeat:Connect(function()
 	local hrp = getHRP()
 	if not hrp then return end
 
-	if currentZoneId == nil and #twoZones > 0 then
-		currentZoneId = twoZones[#twoZones].id
+	if currentZoneId == nil then
+		if #twoZones > 0 then
+			currentZoneId = twoZones[#twoZones].id
+		else
+			local newest, newestOrder = nil, -1
+			for id, z in pairs(zones) do
+				if z and not (z.EndT and t > z.EndT) then
+					for i = #zoneOrder, 1, -1 do
+						if zoneOrder[i] == id and i > newestOrder then
+							newestOrder = i
+							newest = id
+							break
+						end
+					end
+				end
+			end
+			if newest then
+				currentZoneId = newest
+			end
+		end
 	end
 
 	if holdPos and t < holdUntil then
-		if flatDist(hrp.Position, holdPos) > 4 and (t - lastTp) >= TP_COOLDOWN then
-			tpTo(holdPos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
-			lastTp = t
+		local activeNow = getActiveAttacks(t)
+		local newThreat = nil
+		for _, a in ipairs(activeNow) do
+			local rem = a.HitAt and (a.HitAt - t) or math.huge
+			local lead = DODGE_LEAD
+			if a.Attack == "AOE" then lead = AOE_DODGE_LEAD
+			elseif a.Attack == "SlashSideways" then lead = SIDEWAY_DODGE_LEAD end
+			if rem <= lead and rem > -0.25 and isInsideAttack(a, holdPos) then
+				newThreat = a
+				break
+			end
 		end
-		stateParagraph:Set({
-			Title = "Dodge State",
-			Content = ("HOLD %s (%.2fs)"):format(tostring(holdReason or "SAFE"), holdUntil - t),
-		})
-		return
+
+		if not newThreat then
+			if flatDist(hrp.Position, holdPos) > 4 and (t - lastTp) >= TP_COOLDOWN then
+				tpTo(holdPos + Vector3.new(0, ZONE_HEIGHT_PAD, 0))
+				lastTp = t
+			end
+			stateParagraph:Set({
+				Title = "Dodge State",
+				Content = ("HOLD %s (%.2fs)"):format(tostring(holdReason or "SAFE"), holdUntil - t),
+			})
+			return
+		end
+
+		holdPos = nil
+		holdReason = nil
+		holdUntil = 0
 	elseif holdPos and t >= holdUntil then
 		holdPos = nil
 		holdReason = nil
