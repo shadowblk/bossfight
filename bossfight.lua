@@ -16,8 +16,9 @@ local Remote = game:GetService("ReplicatedStorage")
 -- ===== CONFIG =====
 local BOSS_NAME              = "Glacier Guardian"
 local BOSS_CENTER            = Vector3.new(16000, 1005, 1.3)
-local MAX_ARENA_RADIUS       = 72      -- updated at runtime from Barrier.Size.Z/2
+local MAX_ARENA_RADIUS       = 72
 local HIT_LENIENCY           = 1
+local RING_LENIENCY          = 2      -- extra margin for AOE ring test (Insane gap is only 8 studs)
 local DODGE_LEAD             = 1.75
 local AOE_DODGE_LEAD         = 2.0
 local SIDEWAY_DODGE_LEAD     = 2.0
@@ -65,9 +66,17 @@ local clickCount      = 0
 local minigameActive  = false
 local movementLocked  = false
 
+-- ===== HELPERS FIRST (flat/flatDist before anything that uses them) =====
+local function now() return workspace:GetServerTimeNow() end
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+local function flatDist(a, b) return (flat(a) - flat(b)).Magnitude end
+
 local bossCenter = BOSS_CENTER
 
 local function updateBossCenter()
+	-- Barrier part is the source for arena center in the decompiled GetArena.
+	-- Only accept a Barrier within 60 studs of the hardcoded center to avoid
+	-- picking barriers from other arenas in the workspace.
 	for _, d in ipairs(workspace:GetDescendants()) do
 		if d:IsA("BasePart") and d.Name == "Barrier" then
 			local bx, bz = d.Position.X, d.Position.Z
@@ -101,15 +110,13 @@ local function clampToArena(p)
 	end
 	return p
 end
+-- =========================================================
 
-local function now() return workspace:GetServerTimeNow() end
 local function toVec3(v)
 	if typeof(v) == "Vector3" then return v end
 	if typeof(v) == "CFrame" then return v.Position end
 	return nil
 end
-local function flat(v) return Vector3.new(v.X, 0, v.Z) end
-local function flatDist(a, b) return (flat(a) - flat(b)).Magnitude end
 
 local function normalizeAttack(raw)
 	local s = tostring(raw or ""):lower():gsub("[%s_%-]", "")
@@ -162,7 +169,7 @@ local function isInsideAttack(atk, testPos)
 		local dBossTgt = flatDist(boss, target)
 		local dBossPt  = flatDist(boss, testPos)
 		local into = getIntoRing(ringWidth, shape.Gap, dBossTgt, dBossPt)
-		return into >= HIT_LENIENCY and into <= (ringWidth - HIT_LENIENCY)
+		return into >= RING_LENIENCY and into <= (ringWidth - RING_LENIENCY)
 
 	elseif shape.Kind == "Cone" then
 		local off = flat(testPos - boss)
@@ -251,42 +258,72 @@ local function getActiveAttacks(t)
 	return list
 end
 
+-- AOE dodge: score candidates by distance from current position, pick closest safe.
 local function aoeSafePosition(atk, twoZones, hrp)
+	-- 1) Prefer the closest safe click zone
+	local safeZone, bestZD = nil, math.huge
 	for _, e in ipairs(twoZones) do
 		if not isInsideAttack(atk, e.z.Pos) then
-			return e.z.Pos, ("AOE zone #%s"):format(tostring(e.id)), e.id
+			local d = flatDist(hrp.Position, e.z.Pos)
+			if d < bestZD then bestZD = d; safeZone = e end
 		end
 	end
+	if safeZone then
+		return safeZone.z.Pos, ("AOE zone #%s"):format(tostring(safeZone.id)), safeZone.id
+	end
 
+	-- 2) Multi-ring period sampling around targetDist
 	local dBossTgt = atk.Target and flatDist(bossCenter, atk.Target) or 0
-	local gapMid   = dBossTgt + ringWidth / 2 + AOE_GAP / 2
-	local safeDist = math.max(MIN_SAFE_RADIUS, gapMid - AOE_GAP_BIAS)
-
-	local baseDir = (atk.Target and flat(atk.Target - bossCenter)) or flat(hrp.Position - bossCenter)
+	local period   = ringWidth + AOE_GAP
+	local baseDir  = (atk.Target and flat(atk.Target - bossCenter)) or flat(hrp.Position - bossCenter)
 	if baseDir.Magnitude < 1e-3 then baseDir = Vector3.new(1, 0, 0) end
 	baseDir = baseDir.Unit
 
-	local probeAngles = { 0, 0.35, -0.35, 0.7, -0.7, 1.05, -1.05, 1.4, -1.4, math.pi }
-	local probeRadii  = { safeDist, safeDist + 4, safeDist - 4, gapMid, gapMid + 5 }
+	local candidateRadii = {}
+	for k = -2, 2 do
+		local r = dBossTgt + ringWidth / 2 + AOE_GAP / 2 + k * period - AOE_GAP_BIAS
+		if r > MIN_SAFE_RADIUS and r < MAX_ARENA_RADIUS then
+			table.insert(candidateRadii, r)
+		end
+	end
+	if #candidateRadii == 0 then
+		table.insert(candidateRadii, math.max(MIN_SAFE_RADIUS, dBossTgt + ringWidth / 2 + AOE_GAP / 2 - AOE_GAP_BIAS))
+	end
 
-	for _, ang in ipairs(probeAngles) do
-		local c, s = math.cos(ang), math.sin(ang)
-		local dir = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
-		for _, r in ipairs(probeRadii) do
-			r = math.max(MIN_SAFE_RADIUS, r)
-			local cand = Vector3.new(bossCenter.X + dir.X * r, bossCenter.Y, bossCenter.Z + dir.Z * r)
+	-- Sample 17 angles per radius, score by distance from current position
+	local angles = { 0 }
+	for i = 1, 8 do
+		local a = (i / 8) * math.pi
+		table.insert(angles, a)
+		table.insert(angles, -a)
+	end
+
+	local bestPos, bestDist = nil, math.huge
+	for _, r in ipairs(candidateRadii) do
+		for _, ang in ipairs(angles) do
+			local c, s = math.cos(ang), math.sin(ang)
+			local dir = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
+			local cand = clampToArena(Vector3.new(
+				bossCenter.X + dir.X * r, bossCenter.Y, bossCenter.Z + dir.Z * r
+			))
 			if not isInsideAttack(atk, cand) then
-				return clampToArena(cand), ("AOE gap r=%.0f ang=%.2f"):format(r, ang), nil
+				local d = flatDist(hrp.Position, cand)
+				if d < bestDist then bestDist = d; bestPos = cand end
 			end
 		end
 	end
 
+	if bestPos then
+		return bestPos, ("AOE safe r=%.0f"):format(flatDist(bossCenter, bestPos)), nil
+	end
+
+	-- Fallback: push out along baseDir
 	local fallback = Vector3.new(
-		bossCenter.X + baseDir.X * (safeDist + 30),
+		bossCenter.X + baseDir.X * (dBossTgt + ringWidth / 2 + AOE_GAP / 2 + 30),
 		bossCenter.Y,
-		bossCenter.Z + baseDir.Z * (safeDist + 30)
+		bossCenter.Z + baseDir.Z * (dBossTgt + ringWidth / 2 + AOE_GAP / 2 + 30)
 	)
-	return clampToArena(fallback), ("AOE outer r=%.0f"):format(safeDist + 30), nil
+	return clampToArena(fallback), "AOE outer", nil
 end
 
 local function sidewaySafePosition(atk, twoZones, hrp)
@@ -544,6 +581,7 @@ RunService.Heartbeat:Connect(function()
 		end
 	end
 
+	-- Post-dodge hold with threat recheck
 	if holdPos and t < holdUntil then
 		local activeNow = getActiveAttacks(t)
 		local newThreat = nil
