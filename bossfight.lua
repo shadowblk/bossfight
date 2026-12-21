@@ -2,7 +2,7 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 local Window = Rayfield:CreateWindow({
 	Name = "Glacier Guardian Helper",
 	LoadingTitle = "Glacier Guardian Helper",
-	LoadingSubtitle = "AOE gap bias + sideway distance dodge",
+	LoadingSubtitle = "dodge + finish skip/start + click spam",
 	ConfigurationSaving = { Enabled = false },
 	KeySystem = false,
 })
@@ -18,13 +18,16 @@ local BOSS_NAME              = "Glacier Guardian"
 local BOSS_CENTER            = Vector3.new(16000, 1005, 1.3)
 local HIT_LENIENCY           = 1
 local DODGE_LEAD             = 1.75
+local AOE_DODGE_LEAD         = 2.0
+local SIDEWAY_DODGE_LEAD     = 2.0
 local AOE_POST_WAIT          = 0.2
 local ATTACK_POST_WAIT       = 0.2
 local TP_COOLDOWN            = 0.12
 local ZONE_HEIGHT_PAD        = 2.5
 local AOE_GAP                = 10
 local AOE_GAP_BIAS           = 2.0
-local SIDEWAY_SAFE_DIST      = 85
+local SIDEWAY_SAFE_DIST      = 85      -- 75-stud cone radius + 10 base buffer
+local SIDEWAY_EXTRA_BUFFER   = 8       -- extra safety studs beyond base
 local MIN_SAFE_RADIUS        = 8
 local FINISH_WAIT            = 5.0
 local FINISH_TP_POS          = Vector3.new(65.96, 9.29, -94.89)
@@ -60,6 +63,24 @@ local clickThread     = nil
 local clickCount      = 0
 local minigameActive  = false
 local movementLocked  = false
+
+-- Runtime boss center — starts at BOSS_CENTER, updated on StartMinigame
+-- only if a Barrier part is found within 60 studs of the hardcoded centre
+-- (avoids picking barriers from other arenas).
+local bossCenter = BOSS_CENTER
+
+local function updateBossCenter()
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("BasePart") and d.Name == "Barrier" then
+			local bx, bz = d.Position.X, d.Position.Z
+			if math.abs(bx - BOSS_CENTER.X) < 60 and math.abs(bz - BOSS_CENTER.Z) < 60 then
+				bossCenter = Vector3.new(bx, BOSS_CENTER.Y, bz)
+				return true
+			end
+		end
+	end
+	return false
+end
 
 local function now() return workspace:GetServerTimeNow() end
 local function toVec3(v)
@@ -109,7 +130,7 @@ local function isInsideAttack(atk, testPos)
 	local shape = SHAPES[atkName]
 	if not shape then return false end
 
-	local boss = BOSS_CENTER
+	local boss = bossCenter
 	local target = atk.Target or boss
 	local facing = atk.Facing or Vector3.new(0, 0, 1)
 	local origin = (shape.At == "Target") and target or boss
@@ -217,11 +238,11 @@ local function aoeSafePosition(atk, twoZones, hrp)
 		end
 	end
 
-	local dBossTgt = atk.Target and flatDist(BOSS_CENTER, atk.Target) or 0
+	local dBossTgt = atk.Target and flatDist(bossCenter, atk.Target) or 0
 	local gapMid   = dBossTgt + ringWidth / 2 + AOE_GAP / 2
 	local safeDist = math.max(MIN_SAFE_RADIUS, gapMid - AOE_GAP_BIAS)
 
-	local baseDir = (atk.Target and flat(atk.Target - BOSS_CENTER)) or flat(hrp.Position - BOSS_CENTER)
+	local baseDir = (atk.Target and flat(atk.Target - bossCenter)) or flat(hrp.Position - bossCenter)
 	if baseDir.Magnitude < 1e-3 then baseDir = Vector3.new(1, 0, 0) end
 	baseDir = baseDir.Unit
 
@@ -233,7 +254,7 @@ local function aoeSafePosition(atk, twoZones, hrp)
 		local dir = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
 		for _, r in ipairs(probeRadii) do
 			r = math.max(MIN_SAFE_RADIUS, r)
-			local cand = Vector3.new(BOSS_CENTER.X + dir.X * r, BOSS_CENTER.Y, BOSS_CENTER.Z + dir.Z * r)
+			local cand = Vector3.new(bossCenter.X + dir.X * r, bossCenter.Y, bossCenter.Z + dir.Z * r)
 			if not isInsideAttack(atk, cand) then
 				return cand, ("AOE gap r=%.0f ang=%.2f"):format(r, ang), nil
 			end
@@ -241,9 +262,9 @@ local function aoeSafePosition(atk, twoZones, hrp)
 	end
 
 	local fallback = Vector3.new(
-		BOSS_CENTER.X + baseDir.X * (safeDist + 30),
-		BOSS_CENTER.Y,
-		BOSS_CENTER.Z + baseDir.Z * (safeDist + 30)
+		bossCenter.X + baseDir.X * (safeDist + 30),
+		bossCenter.Y,
+		bossCenter.Z + baseDir.Z * (safeDist + 30)
 	)
 	return fallback, ("AOE outer r=%.0f"):format(safeDist + 30), nil
 end
@@ -251,7 +272,7 @@ end
 local function sidewaySafePosition(atk, twoZones, hrp)
 	local facing = atk.Facing and flat(atk.Facing)
 	if not facing or facing.Magnitude < 1e-3 then
-		local away = flat(hrp.Position - BOSS_CENTER)
+		local away = flat(hrp.Position - bossCenter)
 		if away.Magnitude < 1e-3 then away = Vector3.new(1, 0, 0) end
 		facing = away.Unit
 	else
@@ -259,23 +280,26 @@ local function sidewaySafePosition(atk, twoZones, hrp)
 	end
 
 	local behindDir = (-facing)
+	local targetDist = SIDEWAY_SAFE_DIST + SIDEWAY_EXTRA_BUFFER
+
 	local dest = Vector3.new(
-		BOSS_CENTER.X + behindDir.X * SIDEWAY_SAFE_DIST,
-		BOSS_CENTER.Y,
-		BOSS_CENTER.Z + behindDir.Z * SIDEWAY_SAFE_DIST
+		bossCenter.X + behindDir.X * targetDist,
+		bossCenter.Y,
+		bossCenter.Z + behindDir.Z * targetDist
 	)
 
 	local guard = 0
-	while isInsideAttack(atk, dest) and guard < 5 do
+	while isInsideAttack(atk, dest) and guard < 6 do
 		guard = guard + 1
+		targetDist = targetDist + 5
 		dest = Vector3.new(
-			BOSS_CENTER.X + behindDir.X * (SIDEWAY_SAFE_DIST + guard * 5),
-			BOSS_CENTER.Y,
-			BOSS_CENTER.Z + behindDir.Z * (SIDEWAY_SAFE_DIST + guard * 5)
+			bossCenter.X + behindDir.X * targetDist,
+			bossCenter.Y,
+			bossCenter.Z + behindDir.Z * targetDist
 		)
 	end
 
-	return dest, ("Sideway behind r=%.0f"):format(flatDist(dest, BOSS_CENTER)), nil
+	return dest, ("Sideway behind r=%.0f"):format(flatDist(dest, bossCenter)), nil
 end
 
 -- ===== BOSS CLICK SPAM =====
@@ -398,6 +422,15 @@ Remote.OnClientEvent:Connect(function(name, ...)
 		currentZoneId = nil
 		holdUntil = 0; holdPos = nil; holdReason = nil
 		clickCount = 0
+		-- Sync difficulty from the server payload if it echoes one
+		local payload = args[1]
+		if type(payload) == "table" and payload.Difficulty then
+			applyDifficulty(payload.Difficulty)
+		else
+			applyDifficulty(selectedDifficulty)
+		end
+		-- Try to pick up the actual arena barrier for ring math
+		updateBossCenter()
 		if autoClick then startClicks() end
 	end
 end)
@@ -495,8 +528,13 @@ RunService.Heartbeat:Connect(function()
 
 	if soonest then
 		local rem = soonest.HitAt and (soonest.HitAt - t) or 0
-		if rem <= DODGE_LEAD and rem > -0.25 then
-			local atkName = soonest.Attack
+		local atkName = soonest.Attack
+
+		local lead = DODGE_LEAD
+		if atkName == "AOE" then lead = AOE_DODGE_LEAD
+		elseif atkName == "SlashSideways" then lead = SIDEWAY_DODGE_LEAD end
+
+		if rem <= lead and rem > -0.25 then
 
 			if atkName == "AOE" then
 				local needsAoe = isInsideAttack(soonest, hrp.Position)
